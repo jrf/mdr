@@ -70,7 +70,15 @@ pub enum AppMode {
     Reader,
     Search,
     FilePicker,
-    ThemePicker { original_index: usize },
+    ThemePicker {
+        /// Theme active when the picker opened, restored on Esc.
+        original_index: usize,
+        filter: String,
+        /// Indices into `AppState::themes` matching `filter`, in catalog order.
+        filtered: Vec<usize>,
+        /// Position in `filtered`.
+        selected: usize,
+    },
     FilterPicker { picker: PickerState<String>, filter: String },
     TableOfContents { picker: PickerState<(String, usize, u8)> },
     BookmarkList { picker: PickerState<(usize, String)> },
@@ -625,6 +633,10 @@ impl Tab {
         self.search_current = 0;
     }
 
+    /// Recompute search matches as display-line indices (positions in
+    /// `visible_line_indices()`), so they can be used directly as cursor values.
+    /// Matching runs against the rendered text, the same text that
+    /// `highlight_search` highlights.
     pub fn update_search(&mut self) {
         self.search_matches.clear();
         self.search_current = 0;
@@ -632,9 +644,18 @@ impl Tab {
             return;
         }
         let query_lower = self.search_query.to_lowercase();
-        for (i, line) in self.content.lines().enumerate() {
-            if line.to_lowercase().contains(&query_lower) {
-                self.search_matches.push(i);
+        for (display_idx, &line_idx) in self.visible_line_indices().iter().enumerate() {
+            let Some(styled) = self.cached_lines.get(line_idx) else {
+                continue;
+            };
+            let text: String = styled
+                .line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            if text.to_lowercase().contains(&query_lower) {
+                self.search_matches.push(display_idx);
             }
         }
     }
@@ -854,8 +875,9 @@ impl AppState {
                         .collect::<String>()
                 })
                 .unwrap_or_default();
-            let truncated = if text.len() > 50 {
-                format!("{}…", &text[..49])
+            // Truncate by characters, not bytes, so multi-byte text can't panic.
+            let truncated = if text.chars().count() > 50 {
+                format!("{}…", text.chars().take(49).collect::<String>())
             } else {
                 text
             };
@@ -997,7 +1019,84 @@ impl AppState {
         }
         self.mode = AppMode::ThemePicker {
             original_index: self.theme_index,
+            filter: String::new(),
+            filtered: (0..self.themes.len()).collect(),
+            selected: self.theme_index,
         };
+    }
+
+    /// Keep themes whose name contains every typed word ("night moon" finds
+    /// "tokyo night moon"), ignoring case. With the filter cleared, the
+    /// highlight returns to the theme that was active when the picker opened.
+    pub fn theme_picker_rebuild(&mut self) {
+        let AppMode::ThemePicker {
+            original_index,
+            ref filter,
+            ref mut filtered,
+            ref mut selected,
+        } = self.mode
+        else {
+            return;
+        };
+        let terms: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
+        *filtered = self
+            .themes
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| {
+                let name = name.to_lowercase();
+                terms.iter().all(|term| name.contains(term))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        *selected = if filter.trim().is_empty() {
+            filtered
+                .iter()
+                .position(|&index| index == original_index)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.theme_picker_preview();
+    }
+
+    pub fn theme_picker_push(&mut self, c: char) {
+        if let AppMode::ThemePicker { ref mut filter, .. } = self.mode {
+            filter.push(c);
+            self.theme_picker_rebuild();
+        }
+    }
+
+    pub fn theme_picker_pop(&mut self) {
+        if let AppMode::ThemePicker { ref mut filter, .. } = self.mode {
+            filter.pop();
+            self.theme_picker_rebuild();
+        }
+    }
+
+    pub fn theme_picker_move_up(&mut self) {
+        if let AppMode::ThemePicker { ref mut selected, .. } = self.mode {
+            *selected = selected.saturating_sub(1);
+            self.theme_picker_preview();
+        }
+    }
+
+    pub fn theme_picker_move_down(&mut self) {
+        if let AppMode::ThemePicker { ref filtered, ref mut selected, .. } = self.mode {
+            if !filtered.is_empty() {
+                *selected = (*selected + 1).min(filtered.len() - 1);
+            }
+            self.theme_picker_preview();
+        }
+    }
+
+    /// Apply the highlighted theme as a live preview. With no matches, show
+    /// the original theme rather than whatever was last highlighted.
+    fn theme_picker_preview(&mut self) {
+        if let AppMode::ThemePicker { original_index, ref filtered, selected, .. } = self.mode {
+            let index = filtered.get(selected).copied().unwrap_or(original_index);
+            self.theme_picker_select(index);
+        }
     }
 
     pub fn theme_picker_select(&mut self, index: usize) {
@@ -1005,14 +1104,16 @@ impl AppState {
         self.theme = self.themes[index].1;
     }
 
+    /// Keep the highlighted theme. With no matches, keep the original.
     pub fn theme_picker_confirm(&mut self) {
         if matches!(self.mode, AppMode::ThemePicker { .. }) {
+            self.theme_picker_preview();
             self.mode = AppMode::Reader;
         }
     }
 
     pub fn theme_picker_cancel(&mut self) {
-        if let AppMode::ThemePicker { original_index } = self.mode {
+        if let AppMode::ThemePicker { original_index, .. } = self.mode {
             self.theme_index = original_index;
             self.theme = self.themes[original_index].1;
             self.mode = AppMode::Reader;
@@ -1088,7 +1189,7 @@ fn filter_task_lines(lines: Vec<StyledLine<'static>>) -> Vec<StyledLine<'static>
 
 #[cfg(test)]
 mod tests {
-    use super::Tab;
+    use super::{AppMode, AppState, Tab};
     use crate::theme::default_theme;
 
     fn searchable_tab() -> Tab {
@@ -1096,9 +1197,80 @@ mod tests {
             "needle first\none\ntwo\nneedle nearest\nfour\nneedle last\nsix\nseven".into(),
             default_theme(),
         );
+        let _ = tab.get_parsed_lines(80, default_theme());
         tab.search_query = "needle".into();
         tab.update_search();
         tab
+    }
+
+    fn rendered_tab(content: &str) -> Tab {
+        let mut tab = Tab::new_stdin(content.into(), default_theme());
+        let _ = tab.get_parsed_lines(80, default_theme());
+        tab.visible_height = 20;
+        tab.total_lines = tab.visible_line_indices().len();
+        tab
+    }
+
+    fn display_text(tab: &Tab, display_idx: usize) -> String {
+        let line_idx = tab.visible_line_indices()[display_idx];
+        tab.cached_lines[line_idx]
+            .line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn search_lands_on_matching_rendered_line() {
+        // Headings, list items, and blank lines make source line numbers and
+        // display positions diverge.
+        let mut tab = rendered_tab("# Title\nintro\n- a\n- b\nneedle here\n");
+        tab.search_query = "needle".into();
+        tab.update_search();
+        tab.search_first();
+
+        assert!(display_text(&tab, tab.cursor).contains("needle here"));
+    }
+
+    #[test]
+    fn search_respects_folded_sections() {
+        let mut tab = rendered_tab("# A\n\nneedle in a\n\n# B\n\nneedle in b\n");
+        let heading_a = tab
+            .cached_lines
+            .iter()
+            .position(|line| line.heading_text.as_deref() == Some("A"))
+            .unwrap();
+        tab.folded_headings.insert(heading_a);
+        tab.search_query = "needle".into();
+        tab.update_search();
+
+        assert_eq!(tab.search_matches.len(), 1);
+        tab.search_first();
+        assert!(display_text(&tab, tab.cursor).contains("needle in b"));
+    }
+
+    #[test]
+    fn bookmark_list_truncates_multibyte_text_without_panicking() {
+        // Byte 49 falls inside the two-byte `é`.
+        let content = format!("{}é and more text after it\n", "a".repeat(48));
+        let mut app = AppState::new_stdin(
+            String::new(),
+            0,
+            vec![("test".into(), default_theme())],
+            false,
+        );
+        app.tabs[0] = rendered_tab(&content);
+        app.tab_mut().toggle_bookmark();
+
+        app.open_bookmark_list();
+
+        let AppMode::BookmarkList { ref picker } = app.mode else {
+            panic!("bookmark list should open");
+        };
+        let (_, label) = picker.selected_item().unwrap();
+        assert!(label.ends_with('…'));
+        assert!(label.contains('é'));
     }
 
     #[test]

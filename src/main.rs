@@ -424,26 +424,16 @@ fn main() -> io::Result<()> {
                                     }
                                     _ => needs_redraw = false,
                                 },
+                                // Typing filters, so moving uses the arrows (or Ctrl-p/Ctrl-n).
                                 AppMode::ThemePicker { .. } => match key.code {
-                                    KeyCode::Char('j') | KeyCode::Down => {
-                                        let next = (state.theme_index + 1) % state.themes.len();
-                                        state.theme_picker_select(next);
-                                    }
-                                    KeyCode::Char('k') | KeyCode::Up => {
-                                        let next = if state.theme_index == 0 {
-                                            state.themes.len() - 1
-                                        } else {
-                                            state.theme_index - 1
-                                        };
-                                        state.theme_picker_select(next);
-                                    }
-                                    KeyCode::Home => state.theme_picker_select(0),
-                                    KeyCode::End => {
-                                        let last = state.themes.len().saturating_sub(1);
-                                        state.theme_picker_select(last);
-                                    }
+                                    KeyCode::Up => state.theme_picker_move_up(),
+                                    KeyCode::Char('p') if ctrl => state.theme_picker_move_up(),
+                                    KeyCode::Down => state.theme_picker_move_down(),
+                                    KeyCode::Char('n') if ctrl => state.theme_picker_move_down(),
                                     KeyCode::Enter => state.theme_picker_confirm(),
                                     KeyCode::Esc => state.theme_picker_cancel(),
+                                    KeyCode::Backspace => state.theme_picker_pop(),
+                                    KeyCode::Char(c) if !ctrl => state.theme_picker_push(c),
                                     _ => needs_redraw = false,
                                 },
                                 AppMode::FilterPicker { ref mut picker, ref mut filter } => match key.code {

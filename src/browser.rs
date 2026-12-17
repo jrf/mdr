@@ -270,6 +270,9 @@ impl BrowserState {
                 // Re-filter with the new data if there's an active filter
                 if !self.filter.is_empty() {
                     self.rebuild_filter();
+                    self.selected = self
+                        .selected
+                        .min(self.filtered_indices.len().saturating_sub(1));
                 }
                 return true;
             }
@@ -398,6 +401,8 @@ impl BrowserState {
         if entry.is_dir {
             self.current_dir = entry.path.clone();
             self.load_dir();
+            // load_dir discards the recursive list; rescan for the new directory.
+            self.preload_recursive();
             None
         } else {
             Some(entry.path.clone())
@@ -412,9 +417,10 @@ impl BrowserState {
         }
     }
 
-    /// Reload directory contents, preserving filter and selection.
+    /// Reload directory contents, preserving filter, filtering mode, and selection.
     pub fn refresh(&mut self) {
         let old_filter = self.filter.clone();
+        let was_filtering = self.filtering;
         let selected_name = self
             .filtered_indices
             .get(self.selected)
@@ -422,7 +428,10 @@ impl BrowserState {
             .map(|e| e.name.clone());
 
         self.load_dir();
+        // A file was created or removed, so the recursive list is stale too.
+        self.preload_recursive();
         self.filter = old_filter;
+        self.filtering = was_filtering;
         self.rebuild_filter();
 
         let source = self.active_source();
@@ -536,5 +545,52 @@ mod tests {
         browser.stop_filtering();
         assert!(!browser.filtering);
         assert!(browser.filter.is_empty());
+    }
+
+    fn wait_for_recursive(browser: &mut BrowserState) {
+        for _ in 0..500 {
+            if browser.poll_recursive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("recursive scan did not finish");
+    }
+
+    #[test]
+    fn refresh_rescans_recursive_entries_and_keeps_filter_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "mdr-browser-refresh-{}",
+            std::process::id()
+        ));
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("deep-note.md"), "# deep").unwrap();
+
+        let mut browser = BrowserState::new(root.clone());
+        browser.preload_recursive();
+        wait_for_recursive(&mut browser);
+        browser.start_filtering();
+        browser.push_filter('d');
+        browser.push_filter('e');
+        browser.push_filter('e');
+        browser.push_filter('p');
+        assert_eq!(browser.filtered_entries().len(), 1);
+
+        // Simulate the directory watcher firing after a new file appears.
+        std::fs::write(nested.join("deeper-note.md"), "# deeper").unwrap();
+        browser.refresh();
+        assert!(browser.filtering, "refresh must not drop filtering mode");
+        assert_eq!(browser.filter, "deep");
+        wait_for_recursive(&mut browser);
+
+        let names: Vec<&str> = browser
+            .filtered_entries()
+            .iter()
+            .map(|(_, entry)| entry.name.as_str())
+            .collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(names.contains(&"nested/deep-note.md"), "got {names:?}");
+        assert!(names.contains(&"nested/deeper-note.md"), "got {names:?}");
     }
 }

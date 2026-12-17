@@ -68,8 +68,11 @@ fn draw_reader(f: &mut Frame, state: &mut AppState) {
     let area = f.area();
     let theme = state.theme;
 
+    // Paint the theme's background over the whole screen (as cairn does), so
+    // light themes don't draw their dark text on a dark terminal background.
     let outer_block = Block::default()
         .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background))
         .border_style(Style::default().fg(theme.border))
         .padding(Padding::horizontal(1));
 
@@ -309,6 +312,42 @@ fn draw_reader(f: &mut Frame, state: &mut AppState) {
     }
 }
 
+/// Find case-insensitive matches of `query_lower` in `text`, returning byte
+/// ranges into the original `text`. Lowercasing can change byte lengths (e.g.
+/// `İ` → `i̇`), so matching is done on a lowered copy with an offset map back to
+/// original character boundaries.
+fn find_case_insensitive(text: &str, query_lower: &str) -> Vec<(usize, usize)> {
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut lowered = String::with_capacity(text.len());
+    // For each byte of `lowered`: (start, end) of the original char it came from.
+    let mut origin: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (start, character) in text.char_indices() {
+        let end = start + character.len_utf8();
+        for lower in character.to_lowercase() {
+            lowered.push(lower);
+            origin.resize(lowered.len(), (start, end));
+        }
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = lowered[from..].find(query_lower) {
+        let begin = from + pos;
+        let finish = begin + query_lower.len();
+        let start = origin[begin].0;
+        let end = origin[finish - 1].1;
+        match ranges.last_mut() {
+            // Two matches inside one expanded char map to the same range.
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => ranges.push((start, end)),
+        }
+        from = finish;
+    }
+    ranges
+}
+
 fn highlight_search<'a>(line: Line<'a>, query: &str, theme: crate::theme::Theme) -> Line<'a> {
     let query_lower = query.to_lowercase();
     let highlight_style = Style::default()
@@ -320,35 +359,19 @@ fn highlight_search<'a>(line: Line<'a>, query: &str, theme: crate::theme::Theme)
 
     for span in line.spans {
         let text = &span.content;
-        let text_lower = text.to_lowercase();
         let mut start = 0;
-
-        loop {
-            if let Some(pos) = text_lower[start..].find(&query_lower) {
-                let abs_pos = start + pos;
-                // Text before match
-                if abs_pos > start {
-                    new_spans.push(Span::styled(
-                        text[start..abs_pos].to_string(),
-                        span.style,
-                    ));
-                }
-                // The match itself
-                new_spans.push(Span::styled(
-                    text[abs_pos..abs_pos + query.len()].to_string(),
-                    highlight_style,
-                ));
-                start = abs_pos + query.len();
-            } else {
-                // Remainder
-                if start < text.len() {
-                    new_spans.push(Span::styled(
-                        text[start..].to_string(),
-                        span.style,
-                    ));
-                }
-                break;
+        for (match_start, match_end) in find_case_insensitive(text, &query_lower) {
+            if match_start > start {
+                new_spans.push(Span::styled(text[start..match_start].to_string(), span.style));
             }
+            new_spans.push(Span::styled(
+                text[match_start..match_end].to_string(),
+                highlight_style,
+            ));
+            start = match_end;
+        }
+        if start < text.len() {
+            new_spans.push(Span::styled(text[start..].to_string(), span.style));
         }
     }
 
@@ -699,17 +722,44 @@ fn picker_hint_line(
     Line::from(spans)
 }
 
-fn draw_theme_picker(f: &mut Frame, state: &AppState) {
-    let theme = state.theme;
-    let area = f.area();
+const THEME_HINT: &str = " ↑↓ preview  enter select  esc cancel";
 
-    let popup = picker_rect(area);
+/// Inner width that fits the longest theme name, the `" > "` prefix, and the hint.
+fn theme_picker_content_width(state: &AppState) -> u16 {
+    let longest = state
+        .themes
+        .iter()
+        .map(|(name, _)| name.width())
+        .max()
+        .unwrap_or(0);
+    ((longest + 3).max(THEME_HINT.width()) + 1) as u16
+}
+
+/// Popup sized to the whole catalog (not the current matches), so the box
+/// keeps its size while you type.
+fn theme_picker_rect(state: &AppState, area: Rect) -> Rect {
+    let rows = state.themes.len().max(1) as u16;
+    let height = (rows + 4).min(area.height.saturating_sub(2)).max(5);
+    let width = (theme_picker_content_width(state) + 2).min(area.width.saturating_sub(4));
+    centered_rect(width, height, area)
+}
+
+fn draw_theme_picker(f: &mut Frame, state: &AppState) {
+    let AppMode::ThemePicker { ref filter, ref filtered, selected, .. } = state.mode else {
+        return;
+    };
+    let theme = state.theme;
+    let popup = theme_picker_rect(state, f.area());
+    let dim = Style::default().fg(theme.text_dim);
+    let text = Style::default().fg(theme.text);
 
     f.render_widget(Clear, popup);
 
+    // Match the reader underneath, which paints `theme.background`.
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.background))
+        .border_style(Style::default().fg(theme.picker_border))
         .title(" Theme ")
         .title_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
 
@@ -717,54 +767,47 @@ fn draw_theme_picker(f: &mut Frame, state: &AppState) {
     f.render_widget(block, popup);
 
     let chunks = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(1),
+        Constraint::Length(1), // filter input
+        Constraint::Min(1),    // theme list
+        Constraint::Length(1), // hint
     ])
     .split(inner);
 
-    let visible_rows = chunks[0].height as usize;
-    let first_visible = state
-        .theme_index
-        .saturating_add(1)
-        .saturating_sub(visible_rows);
-    let lines: Vec<Line> = state.themes
+    let filter_line = if filter.is_empty() {
+        Line::from(Span::styled(" type to filter...", dim))
+    } else {
+        Line::from(vec![
+            Span::styled(" > ", Style::default().fg(theme.accent)),
+            Span::styled(filter.as_str(), text),
+        ])
+    };
+    f.render_widget(Paragraph::new(filter_line), chunks[0]);
+
+    let max_visible = usize::from(chunks[1].height).max(1);
+    let scroll = selected.saturating_sub(max_visible - 1);
+    let mut lines: Vec<Line> = filtered
         .iter()
+        .filter_map(|&index| state.themes.get(index))
         .enumerate()
-        .skip(first_visible)
-        .take(visible_rows)
-        .map(|(i, (name, _))| {
-            let is_selected = i == state.theme_index;
+        .skip(scroll)
+        .take(max_visible)
+        .map(|(position, (name, _))| {
+            let is_selected = position == selected;
             let prefix = if is_selected { " > " } else { "   " };
             let style = if is_selected {
-                Style::default()
-                    .fg(theme.selection)
-                    .bg(theme.cursor_bg)
-                    .add_modifier(Modifier::BOLD)
+                text.bg(theme.cursor_bg).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(theme.text)
+                text
             };
-            let mut line = Line::from(Span::styled(format!("{}{}", prefix, name), style));
-            if is_selected {
-                let content_width: usize = line.spans.iter().map(|s| s.content.width()).sum();
-                let area_width = chunks[0].width as usize;
-                if content_width < area_width {
-                    line.spans.push(Span::styled(
-                        " ".repeat(area_width - content_width),
-                        Style::default().bg(theme.cursor_bg),
-                    ));
-                }
-            }
-            line
+            Line::from(Span::styled(format!("{prefix}{name}"), style))
         })
         .collect();
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("   no matching theme", dim)));
+    }
+    f.render_widget(Paragraph::new(lines), chunks[1]);
 
-    f.render_widget(Paragraph::new(lines), chunks[0]);
-
-    let hint = Line::from(Span::styled(
-        " j/k:select  enter:ok  esc:cancel",
-        Style::default().fg(theme.key),
-    ));
-    f.render_widget(Paragraph::new(hint), chunks[1]);
+    f.render_widget(Paragraph::new(Line::from(Span::styled(THEME_HINT, dim))), chunks[2]);
 }
 
 fn draw_filter_picker(f: &mut Frame, state: &AppState) {
@@ -784,6 +827,7 @@ fn draw_filter_picker(f: &mut Frame, state: &AppState) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background))
         .border_style(Style::default().fg(theme.accent))
         .title(" Labels ")
         .title_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
@@ -884,6 +928,7 @@ fn draw_toc(f: &mut Frame, state: &AppState) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background))
         .border_style(Style::default().fg(theme.accent))
         .title(" Outline ")
         .title_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
@@ -968,6 +1013,7 @@ fn draw_bookmark_list(f: &mut Frame, state: &AppState) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background))
         .border_style(Style::default().fg(theme.accent))
         .title(" Bookmarks ")
         .title_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
@@ -1074,6 +1120,7 @@ fn draw_help(f: &mut Frame, state: &AppState) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background))
         .border_style(Style::default().fg(theme.accent))
         .title(" Help ")
         .title_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
@@ -1108,13 +1155,16 @@ fn draw_help(f: &mut Frame, state: &AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{draw, picker_rect};
+    use super::{
+        draw, find_case_insensitive, highlight_search, picker_rect, theme_picker_rect, THEME_HINT,
+    };
     use crate::browser::BrowserEntry;
     use crate::state::{AppMode, AppState, Tab};
     use crate::theme::default_theme;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use ratatui::text::Line;
     use ratatui::Terminal;
     use std::path::PathBuf;
 
@@ -1135,6 +1185,38 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn highlight_search_handles_case_folding_that_changes_byte_length() {
+        // `İ` lowercases to two chars (`i` + combining dot), shifting byte offsets.
+        let line = Line::from("İstanbul is big");
+        let highlighted = highlight_search(line, "i", default_theme());
+        let rebuilt: String = highlighted
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+
+        assert_eq!(rebuilt, "İstanbul is big");
+        assert_eq!(
+            find_case_insensitive("İstanbul is big", "i"),
+            vec![(0, 2), (10, 11), (14, 15)]
+        );
+    }
+
+    #[test]
+    fn highlight_search_marks_every_ascii_match() {
+        let theme = default_theme();
+        let highlighted = highlight_search(Line::from("Needle and needle"), "needle", theme);
+        let matched: Vec<&str> = highlighted
+            .spans
+            .iter()
+            .filter(|span| span.style.bg == Some(theme.selection))
+            .map(|span| span.content.as_ref())
+            .collect();
+
+        assert_eq!(matched, vec!["Needle", "needle"]);
     }
 
     #[test]
@@ -1210,7 +1292,7 @@ mod tests {
             themes,
             false,
         );
-        state.mode = AppMode::ThemePicker { original_index: 15 };
+        state.open_theme_picker();
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).expect("test terminal");
 
         terminal
@@ -1221,18 +1303,19 @@ mod tests {
     }
 
     #[test]
-    fn theme_picker_uses_centered_three_quarter_layout() {
+    fn theme_picker_fits_content_and_matches_cairn_layout() {
         let theme = default_theme();
+        let names = ["fire", "catppuccin macchiato", "tokyo night moon"];
         let mut state = AppState::new_reader(
             PathBuf::from("synthetic.md"),
             "# Synthetic".into(),
-            0,
-            vec![("test".into(), theme)],
+            2,
+            names.iter().map(|name| (name.to_string(), theme)).collect(),
             false,
         );
-        state.mode = AppMode::ThemePicker { original_index: 0 };
+        state.open_theme_picker();
         let area = Rect::new(0, 0, 100, 40);
-        let popup = picker_rect(area);
+        let popup = theme_picker_rect(&state, area);
         let mut terminal =
             Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
 
@@ -1241,12 +1324,117 @@ mod tests {
             .expect("draw theme picker");
         let buffer = terminal.backend().buffer();
 
-        assert_eq!(popup, Rect::new(12, 5, 75, 30));
-        assert_eq!(buffer[(popup.x, popup.y)].symbol(), "┌");
-        assert_eq!(
-            buffer[(popup.x + popup.width - 1, popup.y + popup.height - 1)].symbol(),
-            "┘"
+        // Width comes from the hint line (longer than any name); height is
+        // three names plus filter, hint, and two borders.
+        assert_eq!(popup.width, unicode_width::UnicodeWidthStr::width(THEME_HINT) as u16 + 3);
+        assert_eq!(popup.height, 7);
+        assert_eq!(buffer[(popup.x, popup.y)].fg, theme.picker_border);
+        let (title_x, title_y) = find_text(buffer, "Theme").expect("title");
+        assert_eq!(buffer[(title_x, title_y)].fg, theme.accent);
+        let (prompt_x, prompt_y) = find_text(buffer, "type to filter...").expect("filter prompt");
+        assert_eq!(buffer[(prompt_x, prompt_y)].fg, theme.text_dim);
+        assert!(find_text(buffer, "↑↓ preview  enter select  esc cancel").is_some());
+        // The current theme is highlighted with a marker; others are not.
+        let (marker_x, marker_y) = find_text(buffer, "> tokyo night moon").expect("selected row");
+        assert_eq!(buffer[(marker_x, marker_y)].bg, theme.cursor_bg);
+        assert!(find_text(buffer, "> fire").is_none());
+    }
+
+    #[test]
+    fn light_theme_paints_background_everywhere() {
+        let light = crate::theme::Theme {
+            background: ratatui::style::Color::Rgb(225, 226, 231),
+            ..default_theme()
+        };
+        let mut state = AppState::new_reader(
+            PathBuf::from("synthetic.md"),
+            "# Synthetic".into(),
+            0,
+            vec![("tokyo night day".into(), light)],
+            false,
         );
+        state.open_theme_picker();
+        let area = Rect::new(0, 0, 80, 20);
+        let popup = theme_picker_rect(&state, area);
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+
+        terminal
+            .draw(|frame| draw(frame, &mut state))
+            .expect("draw theme picker");
+        let buffer = terminal.backend().buffer();
+
+        // No cell, reader or popup, falls through to the terminal's own
+        // background, so a light theme is never drawn on a dark terminal.
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                assert_ne!(buffer[(x, y)].bg, ratatui::style::Color::Reset, "cell ({x}, {y})");
+            }
+        }
+        let inside = (popup.x + popup.width - 2, popup.y + 2);
+        assert_eq!(buffer[inside].bg, light.background);
+    }
+
+    #[test]
+    fn theme_picker_filters_by_every_word_and_previews_match() {
+        let base = default_theme();
+        let moon = crate::theme::Theme { background: ratatui::style::Color::Rgb(1, 2, 3), ..base };
+        let mut state = AppState::new_reader(
+            PathBuf::from("synthetic.md"),
+            "# Synthetic".into(),
+            0,
+            vec![
+                ("fire".into(), base),
+                ("tokyo night".into(), base),
+                ("tokyo night moon".into(), moon),
+            ],
+            false,
+        );
+        state.open_theme_picker();
+        for c in "night moon".chars() {
+            state.theme_picker_push(c);
+        }
+
+        let AppMode::ThemePicker { ref filtered, .. } = state.mode else {
+            panic!("theme picker should stay open");
+        };
+        assert_eq!(filtered, &vec![2]);
+        assert_eq!(state.theme, moon, "highlighted match is previewed");
+
+        // No match: fall back to the original theme and show a message.
+        state.theme_picker_push('z');
+        assert_eq!(state.theme_index, 0);
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, &mut state))
+            .expect("draw theme picker");
+        assert!(find_text(terminal.backend().buffer(), "no matching theme").is_some());
+
+        // Esc restores the original theme.
+        state.theme_picker_cancel();
+        assert_eq!(state.theme, base);
+        assert!(matches!(state.mode, AppMode::Reader));
+    }
+
+    #[test]
+    fn theme_picker_reselects_original_when_filter_cleared() {
+        let theme = default_theme();
+        let mut state = AppState::new_reader(
+            PathBuf::from("synthetic.md"),
+            "# Synthetic".into(),
+            1,
+            vec![("alpha".into(), theme), ("beta".into(), theme), ("gamma".into(), theme)],
+            false,
+        );
+        state.open_theme_picker();
+        state.theme_picker_push('a');
+        state.theme_picker_pop();
+
+        let AppMode::ThemePicker { selected, .. } = state.mode else {
+            panic!("theme picker should stay open");
+        };
+        assert_eq!(selected, 1);
+        assert_eq!(state.theme_index, 1);
     }
 
     #[test]
