@@ -1088,6 +1088,7 @@ fn draw_help(f: &mut Frame, state: &AppState) {
         ("G / End",      "Go to bottom"),
         ("Enter",        "Fold/unfold / follow link"),
         ("[ / ]",        "Fold all / unfold all"),
+        ("{ / }",        "Previous / next heading"),
         ("x / Space",    "Toggle task checkbox"),
         ("Ctrl-n / p",   "Next / previous unchecked task"),
         ("u",            "Toggle unchecked task filter"),

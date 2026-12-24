@@ -273,6 +273,8 @@ fn main() -> io::Result<()> {
                                         }
                                     }
                                     KeyCode::Char('[') => state.tab_mut().fold_all(),
+                                    KeyCode::Char('{') => state.tab_mut().prev_heading(),
+                                    KeyCode::Char('}') => state.tab_mut().next_heading(),
                                     KeyCode::Char(']') => state.tab_mut().unfold_all(),
                                     KeyCode::Char('x') | KeyCode::Char(' ') => {
                                         state.tab_mut().toggle_checkbox();

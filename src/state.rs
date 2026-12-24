@@ -433,6 +433,49 @@ impl Tab {
         indices.get(self.cursor).copied()
     }
 
+    /// Display positions of headings, in document order. Headings are always
+    /// visible (folding only hides body text), so this covers every heading.
+    fn visible_heading_positions(&self) -> Vec<usize> {
+        self.visible_line_indices()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &line_idx)| {
+                self.cached_lines
+                    .get(line_idx)
+                    .is_some_and(|sl| sl.heading_level.is_some())
+            })
+            .map(|(display_idx, _)| display_idx)
+            .collect()
+    }
+
+    /// Move the cursor to the next heading. Stays put after the last one.
+    pub fn next_heading(&mut self) {
+        let cursor = self.cursor;
+        if let Some(&target) = self
+            .visible_heading_positions()
+            .iter()
+            .find(|&&display_idx| display_idx > cursor)
+        {
+            self.cursor = target;
+            self.ensure_cursor_visible();
+        }
+    }
+
+    /// Move the cursor to the previous heading. From inside a section this is
+    /// that section's own heading; on a heading it is the one before.
+    pub fn prev_heading(&mut self) {
+        let cursor = self.cursor;
+        if let Some(&target) = self
+            .visible_heading_positions()
+            .iter()
+            .rev()
+            .find(|&&display_idx| display_idx < cursor)
+        {
+            self.cursor = target;
+            self.ensure_cursor_visible();
+        }
+    }
+
     pub fn toggle_fold(&mut self) {
         if let Some(idx) = self.cursor_line_idx() {
             if let Some(sl) = self.cached_lines.get(idx) {
@@ -1231,6 +1274,47 @@ mod tests {
         tab.search_first();
 
         assert!(display_text(&tab, tab.cursor).contains("needle here"));
+    }
+
+    #[test]
+    fn heading_navigation_steps_through_visible_headings() {
+        let mut tab = rendered_tab("# A\n\nalpha\n\n## A1\n\nbeta\n\n# B\n\ngamma\n");
+        let heading_at = |tab: &Tab, name: &str| {
+            tab.visible_line_indices()
+                .iter()
+                .position(|&i| tab.cached_lines[i].heading_text.as_deref() == Some(name))
+                .unwrap()
+        };
+        let (a, a1, b) = (heading_at(&tab, "A"), heading_at(&tab, "A1"), heading_at(&tab, "B"));
+
+        tab.cursor = a;
+        tab.next_heading();
+        assert_eq!(tab.cursor, a1);
+        tab.next_heading();
+        assert_eq!(tab.cursor, b);
+        tab.next_heading();
+        assert_eq!(tab.cursor, b, "stays on the last heading");
+
+        // From body text, `{` goes to the heading of the current section.
+        tab.cursor = b + 2;
+        assert!(display_text(&tab, tab.cursor).contains("gamma"));
+        tab.prev_heading();
+        assert_eq!(tab.cursor, b);
+        tab.prev_heading();
+        assert_eq!(tab.cursor, a1);
+        tab.prev_heading();
+        tab.prev_heading();
+        assert_eq!(tab.cursor, a, "stays on the first heading");
+
+        // Folding hides body text but never headings (even subsections), so
+        // `}` from a folded A still lands on A1, then B.
+        let a_line = tab.visible_line_indices()[a];
+        tab.folded_headings.insert(a_line);
+        tab.cursor = a;
+        tab.next_heading();
+        assert_eq!(tab.cursor, heading_at(&tab, "A1"));
+        tab.next_heading();
+        assert_eq!(tab.cursor, heading_at(&tab, "B"));
     }
 
     #[test]

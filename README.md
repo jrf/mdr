@@ -56,6 +56,7 @@ filter (or closes the picker), and `Enter` opens the selection.
 | `G` / `End` | Go to bottom |
 | `Enter` | Fold/unfold section, follow link |
 | `[` / `]` | Fold all / unfold all |
+| `{` / `}` | Previous / next heading |
 | `x` / `Space` | Toggle task checkbox |
 | `Ctrl-n` / `Ctrl-p` | Next / previous unchecked task |
 | `u` | Toggle unchecked task filter |
